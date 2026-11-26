@@ -2,10 +2,8 @@
  * For jsjiami.com.v7
  */
 import { parse } from '@babel/parser'
-import _generate from '@babel/generator'
-const generator = _generate.default
-import _traverse from '@babel/traverse'
-const traverse = _traverse.default
+import generator from '@babel/generator'
+import traverse from '@babel/traverse'
 import * as t from '@babel/types'
 import ivm from 'isolated-vm'
 import PluginEval from './eval.js'
@@ -14,6 +12,7 @@ import deleteIllegalReturn from '../visitor/delete-illegal-return.js'
 import deleteUnusedVar from '../visitor/delete-unused-var.js'
 import parseControlFlowStorage from '../visitor/parse-control-flow-storage.js'
 import pruneIfBranch from '../visitor/prune-if-branch.js'
+import removeControlFlowOb from '../visitor/remove-control-flow-ob.js'
 import splitSequence from '../visitor/split-sequence.js'
 
 const isolate = new ivm.Isolate()
@@ -26,6 +25,36 @@ function evalOneTime(str) {
   const ret = vm.createContextSync().evalSync(String(str))
   vm.dispose()
   return ret
+}
+
+function getAssignmentRange(item, binding) {
+  if (binding.constant) {
+    return undefined
+  }
+  if (!item.isVariableDeclarator() && !item.isAssignmentExpression()) {
+    // Other types cannot be handled now.
+    return undefined
+  }
+  let start = item.node.start
+  let end = -1
+  // Find the first constantViolation after this declaration
+  // According to packages/babel-traverse/src/scope/index.ts, there are four kinds of violations:
+  // AssignmentExpression, ForXStatement, UpdateExpression, UnaryExpression(delete)
+  for (let violation of binding.constantViolations) {
+    if (violation.node.start <= start) {
+      continue
+    }
+    if (end === -1 || violation.node.end < end) {
+      end = violation.node.end
+    }
+  }
+  if (end == -1) {
+    end = 0xffffffff
+  }
+  return {
+    start: start,
+    end: end,
+  }
 }
 
 function decodeGlobal(ast) {
@@ -127,7 +156,7 @@ function decodeGlobal(ast) {
         while (node_table.getFunctionParent()) {
           node_table = node_table.getFunctionParent()
         }
-        let var_string_table = null
+        let var_string_table
         if (node_table.node.id) {
           var_string_table = node_table.node.id.name
         } else {
@@ -154,6 +183,7 @@ function decodeGlobal(ast) {
         // Instead, we can delete it directly
         const up2 = up1.parentPath
         up2.replaceWith(up2.node.left)
+        up2.scope.crawl()
       } else {
         console.warn(`Unexpected ref var_version: ${up1}`)
       }
@@ -216,8 +246,10 @@ function decodeGlobal(ast) {
       while (top.getFunctionParent()) {
         top = top.getFunctionParent()
       }
-      decrypt_code[2] = parse_main_call(top)
-      decrypt_val = top.node.id.name
+      if (top.node?.id?.name) {
+        decrypt_code[2] = parse_main_call(top)
+        decrypt_val = top.node.id.name
+      }
       continue
     }
     if (parent.isCallExpression() && !parent.node.arguments.length) {
@@ -294,9 +326,14 @@ function decodeGlobal(ast) {
     // Hence, var may not be in the current scope, e.g., in a for-loop
     const binding = scope.getBinding(cur_val)
     scope = binding.scope
+    const range = getAssignmentRange(item.path, binding)
     const refs = binding.referencePaths
     const refs_next = []
     for (let ref of refs) {
+      const loc = ref.node.start
+      if (range && (loc < range.start || loc > range.end)) {
+        continue
+      }
       const parent = ref.parentPath
       if (ref.key === 'init') {
         // VariableDeclarator
@@ -307,11 +344,15 @@ function decodeGlobal(ast) {
         })
       } else if (ref.key === 'right') {
         // AssignmentExpression
+        // issue #165
+        const code = 'var ' + parent
+        parent.replaceWith(parent.node.left)
         refs_next.push({
-          name: parent.node.left.name,
+          name: parent.node.name,
           path: parent,
-          code: 'var ' + parent,
+          code: code,
         })
+        parent.scope.crawl()
       } else if (ref.key === 'object') {
         // MemberExpression
         memToStr(parent)
@@ -326,8 +367,14 @@ function decodeGlobal(ast) {
       dfs(stk, ref)
     }
     scope.crawl()
-    item.path.remove()
-    scope.crawl()
+    let skip = false
+    if (item.path.parentPath.isStringLiteral()) {
+      skip = true
+    }
+    if (!skip) {
+      item.path.remove()
+      scope.crawl()
+    }
     console.log(`Exit sub ${stk.length}:${cur_val}`)
     stk.pop()
   }
@@ -338,84 +385,6 @@ function decodeGlobal(ast) {
   }
   dfs([], root)
   return ast
-}
-
-function cleanSwitchCode1(path) {
-  // 扁平控制：
-  // 会使用一个恒为true的while语句包裹一个switch语句
-  // switch语句的执行顺序又while语句上方的字符串决定
-  // 首先碰断是否符合这种情况
-  const node = path.node
-  if (!(t.isBooleanLiteral(node.test) || t.isUnaryExpression(node.test))) {
-    return
-  }
-  if (!(node.test.prefix || node.test.value)) {
-    return
-  }
-  if (!t.isBlockStatement(node.body)) {
-    return
-  }
-  const body = node.body.body
-  if (
-    !t.isSwitchStatement(body[0]) ||
-    !t.isMemberExpression(body[0].discriminant) ||
-    !t.isBreakStatement(body[1])
-  ) {
-    return
-  }
-  // switch语句的两个变量
-  const swithStm = body[0]
-  const arrName = swithStm.discriminant.object.name
-  const argName = swithStm.discriminant.property.argument.name
-  console.log(`扁平化还原: ${arrName}[${argName}]`)
-  // 在while上面的节点寻找这两个变量
-  let arr = []
-  path.getAllPrevSiblings().forEach((pre_path) => {
-    const { declarations } = pre_path.node
-    let { id, init } = declarations[0]
-    if (arrName == id.name) {
-      arr = init.callee.object.value.split('|')
-      pre_path.remove()
-    }
-    if (argName == id.name) {
-      pre_path.remove()
-    }
-  })
-  // 重建代码块
-  const caseList = swithStm.cases
-  let resultBody = []
-  arr.map((targetIdx) => {
-    // 从当前序号开始直到遇到continue
-    let valid = true
-    targetIdx = parseInt(targetIdx)
-    while (valid && targetIdx < caseList.length) {
-      const targetBody = caseList[targetIdx].consequent
-      const test = caseList[targetIdx].test
-      if (!t.isStringLiteral(test) || parseInt(test.value) !== targetIdx) {
-        console.log(`switch中出现乱序的序号: ${test.value}:${targetIdx}`)
-      }
-      for (let i = 0; i < targetBody.length; ++i) {
-        const s = targetBody[i]
-        if (t.isContinueStatement(s)) {
-          valid = false
-          break
-        }
-        if (t.isReturnStatement(s)) {
-          valid = false
-          resultBody.push(s)
-          break
-        }
-        if (t.isBreakStatement(s)) {
-          console.log(`switch中出现意外的break: ${arrName}[${argName}]`)
-        } else {
-          resultBody.push(s)
-        }
-      }
-      targetIdx++
-    }
-  })
-  // 替换整个while语句
-  path.replaceInline(resultBody)
 }
 
 function cleanSwitchCode2(path) {
@@ -498,7 +467,7 @@ function cleanSwitchCode2(path) {
 function cleanDeadCode(ast) {
   traverse(ast, calculateConstantExp)
   traverse(ast, pruneIfBranch)
-  traverse(ast, { WhileStatement: { exit: cleanSwitchCode1 } })
+  traverse(ast, removeControlFlowOb)
   traverse(ast, { ForStatement: { exit: cleanSwitchCode2 } })
   return ast
 }
@@ -562,6 +531,9 @@ function unlockDebugger(path) {
       // setInterval
       let rm = ref.getFunctionParent().parentPath
       if (rm.key === 'expression') {
+        rm = rm.parentPath
+      }
+      if (rm.key === 'callee') {
         rm = rm.parentPath
       }
       rm.remove()
@@ -793,7 +765,7 @@ export default function (code) {
     generator(ast, {
       comments: false,
       jsescOption: { minimal: true },
-    }).code
+    }).code,
   )
   console.log('提高代码可读性...')
   purifyCode(ast)

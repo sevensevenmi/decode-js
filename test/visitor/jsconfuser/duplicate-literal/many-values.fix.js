@@ -1,0 +1,1 @@
+var a = [1, "x", true, 1, "x", true, 0];

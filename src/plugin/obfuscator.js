@@ -4,10 +4,8 @@
  * * Cqxstevexw/decodeObfuscator
  */
 import { parse } from '@babel/parser'
-import _generate from '@babel/generator'
-const generator = _generate.default
-import _traverse from '@babel/traverse'
-const traverse = _traverse.default
+import generator from '@babel/generator'
+import traverse from '@babel/traverse'
 import * as t from '@babel/types'
 import ivm from 'isolated-vm'
 import PluginEval from './eval.js'
@@ -18,6 +16,7 @@ import lintIfStatement from '../visitor/lint-if-statement.js'
 import mergeObject from '../visitor/merge-object.js'
 import parseControlFlowStorage from '../visitor/parse-control-flow-storage.js'
 import pruneIfBranch from '../visitor/prune-if-branch.js'
+import removeControlFlowOb from '../visitor/remove-control-flow-ob.js'
 import splitAssignment from '../visitor/split-assignment.js'
 import splitSequence from '../visitor/split-sequence.js'
 import splitVarDeclaration from '../visitor/split-variable-declaration.js'
@@ -344,7 +343,7 @@ function stringArrayV3(ast) {
       return
     }
     const name_func = path.node.id.name
-    let string_var = -1
+    let string_var
     try {
       if (
         body[0].declarations.length != 1 ||
@@ -528,7 +527,7 @@ function decodeGlobal(ast) {
           let new_str = virtualGlobalEval(old_call)
           console.log(`map: ${old_call} -> ${new_str}`)
           parent.replaceWith(t.StringLiteral(new_str))
-        } catch (e) {
+        } catch {
           // 运行失败则说明函数为其它混淆函数的子函数
           console.log(`sub: ${old_call}`)
           const ret = getChild(parent)
@@ -628,147 +627,11 @@ function decodeCodeBlock(ast) {
   return ast
 }
 
-function cleanSwitchCode(path) {
-  // 扁平控制：
-  // 会使用一个恒为true的while语句包裹一个switch语句
-  // switch语句的执行顺序又while语句上方的字符串决定
-  // 首先碰断是否符合这种情况
-  const node = path.node
-  let valid = false
-  if (t.isBooleanLiteral(node.test) && node.test.value) {
-    valid = true
-  }
-  if (t.isArrayExpression(node.test) && node.test.elements.length === 0) {
-    valid = true
-  }
-  if (!valid) {
-    return
-  }
-  if (!t.isBlockStatement(node.body)) {
-    return
-  }
-  const body = node.body.body
-  if (
-    !t.isSwitchStatement(body[0]) ||
-    !t.isMemberExpression(body[0].discriminant) ||
-    !t.isBreakStatement(body[1])
-  ) {
-    return
-  }
-  // switch语句的两个变量
-  const swithStm = body[0]
-  const arrName = swithStm.discriminant.object.name
-  const argName = swithStm.discriminant.property.argument.name
-  // 在while上面的节点寻找这两个变量
-  let arr = []
-  let rm = []
-  path.getAllPrevSiblings().forEach((pre_path) => {
-    if (!pre_path.isVariableDeclaration()) {
-      return
-    }
-    for (let i = 0; i < pre_path.node.declarations.length; ++i) {
-      const declaration = pre_path.get(`declarations.${i}`)
-      let { id, init } = declaration.node
-      if (arrName == id.name) {
-        if (t.isStringLiteral(init?.callee?.object)) {
-          arr = init.callee.object.value.split('|')
-          rm.push(declaration)
-        }
-      }
-      if (argName == id.name) {
-        if (t.isLiteral(init)) {
-          rm.push(declaration)
-        }
-      }
-    }
-  })
-  if (rm.length !== 2) {
-    return
-  }
-  rm.forEach((pre_path) => {
-    pre_path.remove()
-  })
-  console.log(`扁平化还原: ${arrName}[${argName}]`)
-  // 重建代码块
-  const caseList = swithStm.cases
-  let resultBody = []
-  arr.map((targetIdx) => {
-    // 从当前序号开始直到遇到continue
-    let valid = true
-    targetIdx = parseInt(targetIdx)
-    while (valid && targetIdx < caseList.length) {
-      const targetBody = caseList[targetIdx].consequent
-      const test = caseList[targetIdx].test
-      if (!t.isStringLiteral(test) || parseInt(test.value) !== targetIdx) {
-        console.log(`switch中出现乱序的序号: ${test.value}:${targetIdx}`)
-      }
-      for (let i = 0; i < targetBody.length; ++i) {
-        const s = targetBody[i]
-        if (t.isContinueStatement(s)) {
-          valid = false
-          break
-        }
-        if (t.isReturnStatement(s)) {
-          valid = false
-          resultBody.push(s)
-          break
-        }
-        if (t.isBreakStatement(s)) {
-          console.log(`switch中出现意外的break: ${arrName}[${argName}]`)
-        } else {
-          resultBody.push(s)
-        }
-      }
-      targetIdx++
-    }
-  })
-  // 替换整个while语句
-  path.replaceInline(resultBody)
-}
-
 function cleanDeadCode(ast) {
   traverse(ast, calculateConstantExp)
   traverse(ast, pruneIfBranch)
-  traverse(ast, { WhileStatement: { exit: cleanSwitchCode } })
+  traverse(ast, removeControlFlowOb)
   return ast
-}
-
-function standardIfStatement(path) {
-  const consequent = path.get('consequent')
-  const alternate = path.get('alternate')
-  const test = path.get('test')
-  const evaluateTest = test.evaluateTruthy()
-
-  if (!consequent.isBlockStatement()) {
-    consequent.replaceWith(t.BlockStatement([consequent.node]))
-  }
-  if (alternate.node !== null && !alternate.isBlockStatement()) {
-    alternate.replaceWith(t.BlockStatement([alternate.node]))
-  }
-
-  if (consequent.node.body.length == 0) {
-    if (alternate.node == null) {
-      path.replaceWith(test.node)
-    } else {
-      consequent.replaceWith(alternate.node)
-      alternate.remove()
-      path.node.alternate = null
-      test.replaceWith(t.unaryExpression('!', test.node, true))
-    }
-  }
-
-  if (alternate.isBlockStatement() && alternate.node.body.length == 0) {
-    alternate.remove()
-    path.node.alternate = null
-  }
-
-  if (evaluateTest === true) {
-    path.replaceWithMultiple(consequent.node.body)
-  } else if (evaluateTest === false) {
-    alternate.node === null
-      ? path.remove()
-      : path.replaceWithMultiple(alternate.node.body)
-  }
 }
 
 function standardLoop(path) {
@@ -780,7 +643,8 @@ function standardLoop(path) {
 
 function purifyCode(ast) {
   // 标准化if语句
-  traverse(ast, { IfStatement: standardIfStatement })
+  traverse(ast, lintIfStatement)
+  traverse(ast, pruneIfBranch)
   // 标准化for语句
   traverse(ast, { ForStatement: standardLoop })
   // 标准化while语句
